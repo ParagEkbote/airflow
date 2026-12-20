@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 from typing import Any
 from urllib.parse import quote
@@ -56,11 +58,9 @@ class HuggingFaceHook(BaseHook):
     """
     Access Hugging Face Datasets and Hub APIs using an Airflow connection.
 
-    If ``huggingface_default`` is absent, or no connection ID is configured,
-    huggingface_hub may use ``HF_TOKEN`` or a cached worker login. A missing
-    explicitly named connection raises Airflow's connection-not-found
-    exception. An existing connection with no password disables SDK
-    authentication fallback.
+    The connection password is used when configured, followed by ``HF_TOKEN``
+    or ``HF_HUB_TOKEN``. Unauthenticated access remains available for public
+    Hub operations. Job methods require a resolved token before making a call.
     """
 
     conn_name_attr = "huggingface_conn_id"
@@ -74,6 +74,7 @@ class HuggingFaceHook(BaseHook):
         self.huggingface_conn_id = huggingface_conn_id
         self._allow_ambient_fallback = huggingface_conn_id in (None, self.default_conn_name)
         self._client: HfApi | None = None
+        self._authenticated_client: HfApi | None = None
 
     @classmethod
     def get_ui_field_behaviour(cls) -> dict[str, Any]:
@@ -88,23 +89,58 @@ class HuggingFaceHook(BaseHook):
             "relabeling": {"password": "Access token"},
         }
 
-    def get_token(self) -> str | bool | None:
-        """Return the connection token, ``False`` to disable authentication, or ``None`` for SDK fallback."""
+    def _resolve_token(self, connection: Any | None = None) -> str | None:
+        """Resolve a connection or environment token, if one is configured."""
+        token = getattr(connection, "password", None)
+        if token:
+            self.log.info(
+                "Hugging Face connection resolved; conn_id=%s, conn_type=%s, password_present=True.",
+                connection.conn_id,
+                connection.conn_type,
+            )
+            self.log.info("Hugging Face token source: Airflow connection.")
+            return token
+
+        token = os.getenv("HF_TOKEN") or os.getenv("HF_HUB_TOKEN")
+        if token:
+            self.log.info("Hugging Face token source: environment.")
+            return token
+        self.log.info("Hugging Face token source: none; unauthenticated public access may be used.")
+        return None
+
+    def get_token(self) -> str | None:
+        """Return a token from the Airflow connection or supported environment variables."""
         if not self.huggingface_conn_id:
-            return None
+            return self._resolve_token()
         try:
             connection = self.get_connection(self.huggingface_conn_id)
         except AirflowNotFoundException:
-            if self._allow_ambient_fallback:
-                return None
-            raise
-        return connection.password or False
+            if not self._allow_ambient_fallback:
+                raise
+            connection = None
+        return self._resolve_token(connection)
 
     def get_conn(self) -> HfApi:
         """Return the lazily initialized Hugging Face Hub API client."""
         if self._client is None:
-            self._client = HfApi(token=self.get_token())
+            self.log.info("Hugging Face hook: entering get_conn.")
+            token = self.get_token()
+            self.log.info("Hugging Face hook: token resolved; token_present=%s.", bool(token))
+            self._client = HfApi(token=token)
+            self.log.info("Hugging Face hook: HfApi client initialized.")
         return self._client
+
+    def _get_authenticated_conn(self) -> HfApi:
+        """Return a Hub client with an explicit token for Job operations."""
+        token = self.get_token()
+        if not token:
+            raise ValueError(
+                "Hugging Face Jobs require a token. Configure an Airflow connection with a token "
+                "or set HF_TOKEN or HF_HUB_TOKEN in the task environment."
+            )
+        if self._authenticated_client is None:
+            self._authenticated_client = HfApi(token=token)
+        return self._authenticated_client
 
     def test_connection(self) -> tuple[bool, str]:
         """Check the configured credentials by requesting the authenticated user."""
@@ -127,17 +163,56 @@ class HuggingFaceHook(BaseHook):
         """Return Hub metadata for a dataset repository at the requested revision."""
         return self.get_conn().dataset_info(repo_id, revision=revision)
 
-    async def _aget_token(self) -> str | bool | None:
-        """Async token resolution mirroring get_token without blocking the event loop."""
+    def run_job(self, **kwargs: Any) -> Any:
+        """Submit a container Job to the Hugging Face Hub."""
+        return self._get_authenticated_conn().run_job(**kwargs)
+
+    def run_uv_job(self, script: str, **kwargs: Any) -> Any:
+        """Submit a UV script Job to the Hugging Face Hub."""
+        return self._get_authenticated_conn().run_uv_job(script, **kwargs)
+
+    def inspect_job(self, job_id: str, **kwargs: Any) -> Any:
+        """Return the current state of a Hub Job."""
+        return self._get_authenticated_conn().inspect_job(job_id=job_id, **kwargs)
+
+    def cancel_job(self, job_id: str, **kwargs: Any) -> Any:
+        """Cancel a Hub Job."""
+        return self._get_authenticated_conn().cancel_job(job_id=job_id, **kwargs)
+
+    def list_jobs(self, **kwargs: Any) -> Any:
+        """List Hub Jobs, optionally filtered by labels."""
+        return self._get_authenticated_conn().list_jobs(**kwargs)
+
+    def fetch_job_logs(self, job_id: str, **kwargs: Any) -> Any:
+        """Fetch the logs for a Hub Job."""
+        return self._get_authenticated_conn().fetch_job_logs(job_id=job_id, **kwargs)
+
+    async def arun_job(self, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self.run_job, **kwargs)
+
+    async def arun_uv_job(self, script: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self.run_uv_job, script, **kwargs)
+
+    async def ainspect_job(self, job_id: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self.inspect_job, job_id, **kwargs)
+
+    async def acancel_job(self, job_id: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self.cancel_job, job_id, **kwargs)
+
+    async def alist_jobs(self, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self.list_jobs, **kwargs)
+
+    async def _aget_token(self) -> str | None:
+        """Resolve a token asynchronously from the connection or task environment."""
         if not self.huggingface_conn_id:
-            return None
+            return self._resolve_token()
         try:
             connection = await get_async_connection(self.huggingface_conn_id, hook=self)
         except AirflowNotFoundException:
-            if self._allow_ambient_fallback:
-                return None
-            raise
-        return connection.password or False
+            if not self._allow_ambient_fallback:
+                raise
+            connection = None
+        return self._resolve_token(connection)
 
     @staticmethod
     async def _aget(client: Any, url: str, *, headers: dict[str, str], **kwargs: Any) -> Any:

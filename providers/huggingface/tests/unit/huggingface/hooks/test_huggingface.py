@@ -131,17 +131,17 @@ def test_get_conn_caches_autospecced_hf_api(connection_env):
         api.assert_called_once_with(token="test-secret")
 
 
-def test_empty_named_connection_disables_ambient_token_fallback(monkeypatch):
+def test_empty_connection_uses_environment_token(monkeypatch):
     monkeypatch.setenv("AIRFLOW_CONN_HUGGINGFACE_PUBLIC", '{"conn_type":"huggingface"}')
     monkeypatch.setenv("HF_TOKEN", "worker-write-token")
     with patch("airflow.providers.huggingface.hooks.huggingface.HfApi", autospec=True) as api:
         hook = HuggingFaceHook("huggingface_public")
         hook.get_conn()
-        api.assert_called_once_with(token=False)
+        api.assert_called_once_with(token="worker-write-token")
 
         with patch("datasets.load_dataset", autospec=True) as load:
             hook.load_dataset("org/public")
-        load.assert_called_once_with("org/public", token=False)
+        load.assert_called_once_with("org/public", token="worker-write-token")
 
         dataset = Mock(spec=["push_to_hub"])
         hook.push_to_hub(dataset, "org/public")
@@ -150,7 +150,7 @@ def test_empty_named_connection_disables_ambient_token_fallback(monkeypatch):
 
 @requires_async_session
 @pytest.mark.asyncio
-async def test_aget_dataset_info_empty_named_connection_sends_no_authorization_header(monkeypatch, mocker):
+async def test_aget_dataset_info_uses_environment_token_for_empty_connection(monkeypatch, mocker):
     monkeypatch.setenv("AIRFLOW_CONN_HUGGINGFACE_PUBLIC", '{"conn_type":"huggingface"}')
     monkeypatch.setenv("HF_TOKEN", "worker-write-token")
     http = _async_http()
@@ -171,7 +171,7 @@ async def test_aget_dataset_info_empty_named_connection_sends_no_authorization_h
 
     assert info.id == "org/public"
     assert len(requests) == 1
-    assert "authorization" not in requests[0].headers
+    assert requests[0].headers["authorization"] == "Bearer worker-write-token"
 
 
 def test_connection_test_success_and_failure(connection_env):
@@ -183,20 +183,47 @@ def test_connection_test_success_and_failure(connection_env):
         assert hook.test_connection() == (False, "invalid token")
 
 
-def test_no_connection_defers_to_huggingface_hub_fallback(monkeypatch):
+def test_no_connection_passes_environment_token_to_huggingface_hub(monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "ambient-token")
     with patch("airflow.providers.huggingface.hooks.huggingface.HfApi", autospec=True) as api:
         hook = HuggingFaceHook(None)
         hook.get_conn()
-        api.assert_called_once_with(token=None)
+        api.assert_called_once_with(token="ambient-token")
 
 
-def test_default_missing_connection_allows_sdk_fallback(monkeypatch):
+def test_default_missing_connection_uses_environment_token(monkeypatch):
     monkeypatch.delenv("AIRFLOW_CONN_HUGGINGFACE_DEFAULT", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "ambient-token")
+    with patch.object(
+        BaseHook, "get_connection", autospec=True, side_effect=AirflowNotFoundException("missing")
+    ):
+        assert HuggingFaceHook().get_token() == "ambient-token"
+
+
+def test_missing_connection_and_environment_token_raises(monkeypatch):
+    monkeypatch.delenv("AIRFLOW_CONN_HUGGINGFACE_DEFAULT", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_HUB_TOKEN", raising=False)
     with patch.object(
         BaseHook, "get_connection", autospec=True, side_effect=AirflowNotFoundException("missing")
     ):
         assert HuggingFaceHook().get_token() is None
+        with pytest.raises(ValueError, match="Hugging Face Jobs require a token"):
+            HuggingFaceHook().list_jobs()
+
+
+def test_job_methods_pass_job_id_as_keyword(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    with patch("airflow.providers.huggingface.hooks.huggingface.HfApi", autospec=True) as api_type:
+        hook = HuggingFaceHook(None)
+        hook.inspect_job("job-1", namespace="org")
+        hook.cancel_job("job-1", namespace="org")
+        hook.fetch_job_logs("job-1", namespace="org")
+
+    api = api_type.return_value
+    api.inspect_job.assert_called_once_with(job_id="job-1", namespace="org")
+    api.cancel_job.assert_called_once_with(job_id="job-1", namespace="org")
+    api.fetch_job_logs.assert_called_once_with(job_id="job-1", namespace="org")
 
 
 def test_explicit_invalid_connection_fails(monkeypatch):
@@ -218,11 +245,13 @@ def test_load_dataset_passes_token_and_propagates_library_exception(connection_e
 
 
 def test_connection_extra_token_is_ignored(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_HUB_TOKEN", raising=False)
     monkeypatch.setenv(
         "AIRFLOW_CONN_HUGGINGFACE_EXTRA_TEST",
         '{"conn_type":"huggingface","extra":{"token":"ignored"}}',
     )
-    assert HuggingFaceHook("huggingface_extra_test").get_token() is False
+    assert HuggingFaceHook("huggingface_extra_test").get_token() is None
 
 
 def test_find_commit_by_marker_matches_unsuffixed_final_commit_and_rejects_parts():
@@ -273,11 +302,24 @@ def test_find_commit_by_marker_scans_pull_request_refs_when_requested():
 
 
 @pytest.mark.asyncio
-async def test_aget_token_falls_back_to_ambient_for_default_connection(monkeypatch):
+async def test_aget_token_uses_environment_token_for_default_connection(monkeypatch):
     monkeypatch.delenv("AIRFLOW_CONN_HUGGINGFACE_DEFAULT", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "ambient-token")
     hook = HuggingFaceHook()
 
-    assert await hook._aget_token() is None
+    assert await hook._aget_token() == "ambient-token"
+
+
+@pytest.mark.asyncio
+async def test_async_job_call_requires_connection_or_environment_token(monkeypatch):
+    monkeypatch.delenv("AIRFLOW_CONN_HUGGINGFACE_DEFAULT", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_HUB_TOKEN", raising=False)
+    with patch("airflow.providers.huggingface.hooks.huggingface.get_async_connection", autospec=True) as get_conn:
+        get_conn.side_effect = AirflowNotFoundException("missing")
+        assert await HuggingFaceHook()._aget_token() is None
+        with pytest.raises(ValueError, match="Hugging Face Jobs require a token"):
+            await HuggingFaceHook().ainspect_job("job-1")
 
 
 @pytest.mark.asyncio

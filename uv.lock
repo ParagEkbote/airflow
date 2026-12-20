@@ -6573,7 +6573,7 @@ requires-dist = [
     { name = "apache-airflow-providers-openlineage", marker = "extra == 'openlineage'", editable = "providers/openlineage" },
     { name = "datasets", specifier = ">=5.0.0" },
     { name = "dill", specifier = ">=0.3.8" },
-    { name = "huggingface-hub", specifier = ">=0.24" },
+    { name = "huggingface-hub", specifier = ">=2.4.0" },
     { name = "multiprocess", specifier = ">=0.70.16" },
 ]
 provides-extras = ["openlineage"]

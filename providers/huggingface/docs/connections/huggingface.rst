@@ -28,11 +28,11 @@ publication lookup, and ``whoami()`` connection testing. A successful
 connection test confirms that the token authenticates; it does not check
 access to a particular dataset or repository.
 
-If the default connection is absent, no token is passed explicitly and
-``huggingface_hub`` can use ``HF_TOKEN`` or a cached worker login. If an
-explicit non-default connection ID is provided but cannot be resolved, the
-hook raises Airflow's connection-not-found exception. An existing connection
-with no password disables SDK authentication fallback by passing ``token=False``.
+If the default connection is absent, or the connection has no password, the
+hook checks ``HF_TOKEN`` and then ``HF_HUB_TOKEN``. An explicitly named
+non-default connection that cannot be resolved raises Airflow's
+connection-not-found exception. Public Hub operations can run without a token;
+Hugging Face Job methods fail before making an API call if no token is found.
 
 Public dataset loads can use anonymous access, but passing a token can provide
 better rate limits on the Hugging Face Hub. Private or gated reads need a token

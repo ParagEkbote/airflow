@@ -28,12 +28,13 @@ artifact store is shared.
 Supported capabilities
 ----------------------
 
-* Airflow connection based Hub authentication, with Hub SDK fallback when the
-  default connection is absent.
+* Airflow connection or environment based Hub authentication, with anonymous
+  access available for public Hub operations.
 * Revision pinning and source provenance for Hub dataset loads.
 * Split aware Parquet handoff with features metadata and content fingerprints.
 * Synchronous publication of materialized or streamed datasets with the Hub
   commit SHA and URL in results.
+* Deferrable Hub Jobs for container commands and UV scripts.
 * ``hf://datasets/<repo_id>`` assets and OpenLineage conversion.
 
 ``StreamDatasetOperator`` lazily transforms and filters an ``IterableDataset``
@@ -52,10 +53,11 @@ Install into an Airflow environment with Python 3.11 through 3.14:
    pip install apache-airflow-providers-huggingface
 
 The provider requires ``apache-airflow>=3.0,<4``,
-``apache-airflow-providers-common-compat>=1.23.0``, ``datasets>=5.0.0``, and
-``huggingface-hub>=0.24``. For ``s3://`` and ``gs://`` artifacts, install the
-corresponding storage provider and filesystem dependency. Select
-the matching Airflow connection in the URI's user-info section, for example
+``apache-airflow-providers-common-compat>=1.24.0``, ``datasets>=5.0.0``, and
+``huggingface-hub>=2.4.0``. This floor provides label-filtered ``list_jobs``
+for reattaching to a running Job after a task retry. For ``s3://`` and
+``gs://`` artifacts, install the corresponding storage provider and filesystem
+dependency. Select the matching Airflow connection in the URI's user-info section, for example
 ``s3://aws_default@my-bucket/path/data.json`` or
 ``gs://google_cloud_default@my-bucket/path/data.json``. Without a connection
 ID in the URI, the filesystem uses its default credential chain; configuring
@@ -76,6 +78,7 @@ Guides
 
    Connection types <connections/index>
    Operators <operators/datasets>
+   Hugging Face Jobs <operators/jobs>
    artifacts
    Security <security>
    changelog
